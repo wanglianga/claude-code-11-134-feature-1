@@ -27,7 +27,7 @@ npm run build
 # 4. 本地预览生产包（http://localhost:4173）
 npm run preview
 
-# 5. 核心逻辑单元测试（Vitest，纯函数，58 个用例）
+# 5. 核心逻辑单元测试（Vitest，纯函数，87 个用例）
 npm test            # 单次运行
 npm run test:watch # 监听模式
 
@@ -64,7 +64,9 @@ docker compose up --build
   | B | `cue-B` | `[2000, 3000)` | `B 句：两秒位置的标记` |
 
 - 也可点击 **「🎞️ 生成测试画面」** 只生成 5000ms 标记视频；或 **「📁 导入本地视频」** 选择任意浏览器可播放的 mp4/webm/mov（视频 Blob 同样存入 IndexedDB）。
-- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / seek / drag / split / mergeNext / exportPackage / undo ...`），仅供本机验证。
+- **「🧭 同步示例」** 载入「字幕来自另一剪辑版本、开头对齐后段漂移」的示例：源轨 4 句 + 3 个候选同步锚点
+  （源 0→媒体 100、源 1000→媒体 1300、源 2000→媒体 2100），用于验证分段线性映射、逐句对比与采用/撤销（见 4.7）。
+- 自动化验证钩子：页面控制台/Playwright 内可使用 `window.__WB__`（`getState / getVisibleCueId / getDisplayCues / seek / drag / split / mergeNext / exportPackage / setSyncAnchors / adoptSync / revertSync / loadSyncSample / undo ...`），仅供本机验证。
 
 ## 4. 本题规则的实现位置与行为约定
 
@@ -156,9 +158,43 @@ docker compose up --build
                   "lines": [ { "text": "A 句：从零毫秒开始", "widthPx": 512.3 } ] }
     }
   ],
-  "validation": { "trackIssues": [], "overflowCueIds": [], "publishable": true }
+  "validation": { "trackIssues": [], "overflowCueIds": [], "uncalibratedCueIds": [], "syncIssues": [], "publishable": true }
 }
 ```
+
+> 若采用了同步映射且媒体版本一致，包内 `cues` 的 `startMs/endMs` 为**校准后媒体时间**，每句附 `sync`
+> （源时间、取整前有理数、所用锚段），并含顶层 `sync` 块；否则导出原轨、`sync.active=false`（见 4.7）。
+
+### 4.7 片段级同步校准：分段锚点映射（`src/core/sync.ts`、`src/components/SyncPanel.tsx`）
+
+字幕有时来自**另一个剪辑版本**：开头对齐而后半段逐渐漂移，给整轨加同一常数无法修正。本功能用
+**成对整数毫秒锚点**（源字幕时刻 → 当前媒体时刻）做分段线性映射：
+
+- **映射规则**：锚点源/目标都**严格递增**；落在相邻锚点区间内时按线性比例
+  `target = tL + (s - sL)·(tR - tL)/(sR - sL)` 计算；**锚范围之外一律不外推**，相关字幕标「待校准」。
+- **有理数 → 发布取整**：映射结果先保留最简有理数 `num/den`（整数运算，无浮点误差），发布时再做
+  **非负四舍五入、中点进 1（half-up）**：`2.5→3`、`1.5→2`、`2.666→3`。
+- **起止各自映射 + 后置校验**：每句 start、end 分别映射后，检查①正时长（取整后变零长要定位）、
+  ②同轨不重叠。取整后才变零长或两句相撞时，**只定位报告并阻止发布（`zero-length`/`collision`），
+  不静默挤开、不截短任何字幕**。
+- **双向定位**：`buildSyncIndex` 预建锚段与**源/目标双侧升序时间索引**，`mapSourceToTarget` /
+  `mapTargetToSource`（逐段求逆）与 `locateSourceSegment`/`locateTargetSegment` 均二分查找 O(log n)，
+  长片反复跳到末端也不会逐句线性扫描；改中间锚时两侧索引与涉及句同步重建（`diffAffectedCueIds`）。
+- **每条映射保留所用锚段**：`mapSourceToTarget` 结果带 `segment`，导出包每句 `sync` 也记录 `startSegment/endSegment`。
+- **候选 vs 采用（不覆盖原时间）**：拖动/编辑锚点只生成**候选**（写入 `sync.anchors`，进入撤销栈），
+  右侧面板逐句展示「原轨（源时间）｜校准轨（媒体时间）｜锚段｜状态」，用户可对比后再点
+  **「采用整套映射」**。采用时冻结锚点快照 `appliedAnchors` 并绑定媒体版本 `mediaVersion`；
+  **采用后原字幕时间仍保留**（数据层从未被覆盖），高亮/画布/句表/导出都切到校准轨，时间轴显示校准位置并置为只读。
+- **撤销采用 = 恢复整套映射**：一次原子提交清空采用态（Ctrl+Z 可再恢复采用），原轨立即复原。
+- **媒体换版守卫**：映射绑定 `mediaVersion = blobKey|name`；重新导入/生成到不同 Blob 后旧映射判为
+  `stale`，**绝不把旧校准轨重新挂到当前媒体**，高亮与导出退回原轨并给出提示；
+  `evaluateSyncSnapshot(doc, expectedVersion)` 为异步/延迟求值提供版本守卫（不一致返回 `null`）。
+- **导出一致**：导出复用同一 `resolveTrackSync`，包内时间、`sync` 块、逐句锚段与高亮/画布来自**同一修订快照**；
+  存在待校准句、零长、相撞、超媒体或锚点非法时 `publishable=false` 并阻止下载。
+
+题目核对数值（同步示例锚 源0→媒体100、源1000→媒体1300、源2000→媒体2100）：
+源 500→**媒体 700**（第一段 1.2 比例）；加第三锚后第二段比例不同，源 1500→**媒体 1700**，
+逐段反向 媒体 1700→**源 1500**。以上与实际浏览器验证一致。
 
 ## 5. 目录结构
 
@@ -171,8 +207,10 @@ src/
     layout.ts      贪心断行 + ASCII 词超长逐字素拆 + 超限标记
     drag.ts        clamp / cascade 两路拖动规划与预演
     cues.ts        入出点编辑、拆分、合并、删除、新增、修订号
-    exportPackage.ts  JSON 字幕包构建与下载
-    sample.ts      5000ms A/B 规范示例与空白工程
+    sync.ts        分段同步映射：锚点校验、有理数映射、half-up 取整、双向索引、逐段求逆、
+                   整轨校准（零长/相撞/越界定位）、媒体换版与过期求值守卫
+    exportPackage.ts  JSON 字幕包构建与下载（含 sync 校准块与逐句锚段）
+    sample.ts      5000ms A/B 规范示例、同步校准示例与空白工程
     testPattern.ts Canvas 时间标记画面绘制 + MediaRecorder 生成 + Canvas 测量器
     uid.ts
   state/useProjectStore.ts  文档状态、撤销/重做（合并）、Toast、IDB 自动保存
@@ -182,12 +220,13 @@ src/
   storage/idb.ts            IndexedDB kv / blobs 存储
   components/       Header / WelcomeOverlay / PlayerStage / SubtitleCanvas /
                     Transport / Timeline / CueList / CueEditor / SettingsPanel /
-                    DragPreviewDialog / SplitDialog / ToastStack
-  App.tsx          接线、快捷键、导出快照、window.__WB__ 验证钩子
+                    SyncPanel / DragPreviewDialog / SplitDialog / ToastStack
+  App.tsx          接线、快捷键、同步采用/撤销、导出快照、window.__WB__ 验证钩子
   main.tsx         入口（引入内置 Noto Sans SC 400/700）
   styles.css
-test/              Vitest：time / grapheme / layout / drag / cues / export（58 用例）
-e2e/browser-check.mjs  真实浏览器 Playwright 验证脚本（可选，见下）
+test/              Vitest：time / grapheme / layout / drag / cues / export / sync（87 用例）
+e2e/browser-check.mjs  真实浏览器回归验证脚本（可选，见下）
+e2e/sync-check.mjs     同步校准功能真实浏览器验证脚本（可选，见下）
 Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 ```
 
@@ -201,7 +240,7 @@ Dockerfile / docker-compose.yml / nginx.conf / .dockerignore
 npm test
 ```
 
-实际结果：**6 个测试文件、58 个用例全部通过**，覆盖：
+实际结果：**7 个测试文件、87 个用例全部通过**，覆盖：
 
 - `floorCurrentTimeMs` 取整与非法值；`start<=t<end` 在 999/1000/2000/3000 的可见性；
   相邻端点允许、重叠/负时间/end<=start/超媒体/非整数校验。
@@ -211,14 +250,20 @@ npm test
 - **规范样例两路拖动数值**：夹紧 A→[1000,2000)/B 不变；联动 A→[2500,3500)/B→[3500,4500)；
   媒体末端溢出整次拒绝；只向后；联动链遇未碰撞句停止；越界链拒绝；来源字段保留。
 - 拆分双约束与来源关系；合并相邻/连续性/换行连接原文；时间编辑校验；新增句夹紧。
-- 导出包 schema、修订快照与后续编辑解耦、超限/重叠 `publishable=false`、JSON 稳定与字体测量说明。
+- 导出包 schema、修订快照与后续编辑解耦、超限/重叠 `publishable=false`、JSON 稳定与字体测量说明、
+  导出 `sync` 块（已采用导出校准时间+逐句有理数/锚段、未采用/换版退回原轨、越界阻止发布）。
+- **同步校准（`test/sync.test.ts`，25 用例）**：half-up（2.5→3/1.5→2/2.666→3）；题目数值
+  源0→100、源1000→1300、源500→700 与源1500→1700、反向1700→1500；非整数比例保留有理数后才取整；
+  锚外不外推（正向/逆向）；锚点恒等；双向定位；**百段锚跨段随机存取与逐段反向**；
+  改中间锚重建索引与影响句；取整后相撞/零长只定位不挤开；重复源锚/目标非严格递增/非整数/少于 2 锚拒绝；
+  媒体换版 stale 退回原轨；过期求值守卫返回 null；越界句阻止发布。
 
 ### 6.2 类型检查与构建
 
 ```bash
 npm run typecheck   # tsc -b，strict + noUnusedLocals，实际通过（exit 0）
 npm run build       # tsc -b && vite build，实际成功：dist/ 产出 index.html、
-                    # assets/index-*.js（约 208 kB / gzip 70 kB）、CSS 与 Noto Sans SC 子集字体
+                    # assets/index-*.js（约 231 kB / gzip 78 kB）、CSS 与 Noto Sans SC 子集字体
 ```
 
 ### 6.3 真实浏览器验证（Playwright + Chromium headless-shell）
@@ -255,6 +300,15 @@ headless-shell 二进制从 Playwright 官方 CDN 下载），对 `npm run previ
 > 监听挂载，`loadedmetadata/seeked` 未绑定（定位态不清除、时长不更新）。已修复为「主树常驻 + 启动屏覆盖层」，
 > 并加固无 source 时的 seek 守卫；修复后上述 46 项全部通过。这也是坚持做真实浏览器验证的价值。
 
+**同步校准专项：`e2e/sync-check.mjs` 一次跑通 `27/27 PASS、退出码 0`**（截图 `/tmp/wb-e2e/shots-sync/sync-final.png`），
+覆盖：载入同步示例（3 候选锚点未采用 → 显示轨=原轨）；逐句对比表校准时间
+（S2 `580–1180`、S3 `1180–1780`）；双向试算（源 500→**媒体 700**、媒体 1700→**源 1500**）；
+采用后 `syncStatus=ok`、`appliedAnchors` 冻结、显示轨/时间轴均为校准时间、高亮按校准边界
+（t=579→S1、t=580→S2、t=1180→S3）；导出 `sync.active=true`、每句 `sync` 带源时间/有理数/锚段、`publishable=true`；
+撤销采用恢复原轨（S2 回到 400）；**编辑候选中间锚不改变已采用结果**、候选编辑可 Ctrl+Z 撤销；
+锚范围之外（仅源 0–1000 的锚）时 `publishable=false` 且待校准句被标出；全程无未预期控制台错误。
+同步专项与原 46 项回归均在本次交付**实际执行通过**。
+
 运行方式（在项目外或安装可选依赖后）：
 
 ```bash
@@ -264,6 +318,7 @@ npm run preview
 mkdir -p /tmp/wb-e2e && cd /tmp/wb-e2e && npm i playwright@1.49.1
 npx playwright install chromium          # 若官方 CDN 慢，可设 PLAYWRIGHT_DOWNLOAD_HOST 镜像
 node /workspace/134/e2e/browser-check.mjs
+node /workspace/134/e2e/sync-check.mjs   # 同步校准专项（先用顶部「🧭 同步示例」或直接调用 __WB__.loadSyncSample）
 # 若 Chromium 缺系统库且无 root，可参考上文解压 deb + LD_LIBRARY_PATH 的方式，
 # 或直接在有完整桌面库的环境 / Docker 中运行。
 ```
@@ -279,6 +334,14 @@ node /workspace/134/e2e/browser-check.mjs
 7. **拖动冲突**：载入示例拖 A 到 2500，先看预演表；默认夹紧提交得 A[1000,2000)；重载示例再拖并切「联动推送」得 A[2500,3500)/B[3500,4500)。
 8. **超限阻止发布**：把最大行数调到 1 或加长文字，Canvas 红框、导出被拦截并提示具体句；恢复后可导出。
 9. **工程恢复**：编辑后刷新页面，出现恢复卡片，恢复后字幕、样式与视频都在。
+10. **分段同步映射**：载入「🧭 同步示例」→ 右侧「同步校准」面板逐句对比原轨与校准轨（S2 应为 `580–1180`）；
+    试算「源 500」得「媒体 700」、试算「媒体 1700」得「源 1500」。
+11. **不覆盖原时间 + 对比**：拖动/编辑锚点仅生成候选，原字幕时间不动；点「采用整套映射」后高亮/画布/时间轴/导出
+    切到校准轨，句表与编辑器仍显示原（源）时间并在编辑器给出「校准轨显示」对比；「撤销采用」立即复原。
+12. **取整规则**：中点进 1（如 2.5→3）；取整后才变零长或两句相撞时，面板报 `zero-length`/`collision` 并禁止发布，
+    不会挤开或截短字幕。
+13. **锚外不外推 / 媒体换版**：把锚范围收窄到只覆盖前几句，剩余句标「待校准」且导出被拦截；
+    重新导入另一份媒体后旧映射判为过期（提示「已过期」），高亮与导出退回原轨，不会把旧校准轨挂到新媒体。
 
 ---
 
@@ -286,6 +349,8 @@ node /workspace/134/e2e/browser-check.mjs
 
 - 不适配所有字幕标准（SRT/ASS/VTT 导入导出不在范围）；只产出本题规定的 `cc-subtitle-workbench/package` JSON。
 - 单条字幕轨；不做多轨、不做语音识别、不做时间轴波形。
+- 同步校准为「成对整数毫秒锚点的分段线性映射」，不做音频波形对齐或自动检测同步点；同步点需用户确认。
+  锚范围之外按题目要求**不外推**（相关句标待校准并阻止发布），需补锚点覆盖。
 - 代码生成测试画面依赖浏览器 `Canvas.captureStream` + `MediaRecorder`（Chrome/Edge/Firefox 现代版本支持；
   本仓库验证使用 Chromium headless-shell）。
 - 跨字体/跨机器的断行像素不保证一致；包内保存导出时实测宽度与字体信息，重读后按当前字体重新测量。

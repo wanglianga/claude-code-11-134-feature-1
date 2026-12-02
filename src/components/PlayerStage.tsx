@@ -3,12 +3,14 @@ import type { ProjectDoc } from '../core/types';
 import { DEFAULT_SETTINGS, FRAME_SIZES } from '../core/types';
 import { visibleCueAt } from '../core/time';
 import type { PlayerController } from '../hooks/usePlayer';
-import type { CueLayout } from '../core/types';
+import type { Cue, CueLayout } from '../core/types';
 import { SubtitleCanvas } from './SubtitleCanvas';
 
 interface PlayerStageProps {
   player: PlayerController;
   doc: ProjectDoc | null;
+  /** 当前应显示的字幕轨（校准可用时为校准轨，否则原轨）；高亮与导出取同一版本 */
+  cues: Cue[];
   layouts: Record<string, CueLayout>;
   mediaUrl: string | null;
 }
@@ -30,7 +32,7 @@ export function containRect(stageW: number, stageH: number, videoW: number, vide
   return { x: (stageW - width) / 2, y: (stageH - height) / 2, width, height };
 }
 
-export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps) {
+export function PlayerStage({ player, doc, cues, layouts, mediaUrl }: PlayerStageProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 0, height: 0 });
   const [videoSize, setVideoSize] = useState({ width: 0, height: 0 });
@@ -72,7 +74,7 @@ export function PlayerStage({ player, doc, layouts, mediaUrl }: PlayerStageProps
     [stageSize, videoSize],
   );
 
-  const visible = doc ? visibleCueAt(doc.cues, player.timeMs) : null;
+  const visible = doc ? visibleCueAt(cues, player.timeMs) : null;
   const layout = visible ? layouts[visible.id] : undefined;
 
   return (

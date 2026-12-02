@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Header } from './components/Header';
 import { PlayerStage } from './components/PlayerStage';
 import { Transport } from './components/Transport';
@@ -10,10 +10,11 @@ import { DragPreviewDialog } from './components/DragPreviewDialog';
 import { SplitDialog } from './components/SplitDialog';
 import { ToastStack } from './components/ToastStack';
 import { WelcomeOverlay } from './components/WelcomeOverlay';
+import { SyncPanel } from './components/SyncPanel';
 import { useProjectStore } from './state/useProjectStore';
 import { usePlayer } from './hooks/usePlayer';
 import { useLayouts } from './hooks/useLayouts';
-import { createSampleDoc, createEmptyDoc, SAMPLE_BLOB_KEY } from './core/sample';
+import { createSampleDoc, createEmptyDoc, createSyncSampleDoc, SAMPLE_BLOB_KEY } from './core/sample';
 import { generatePatternVideo } from './core/testPattern';
 import { loadProjectDoc, loadMediaBlob, saveMediaBlob } from './storage/idb';
 import {
@@ -29,6 +30,8 @@ import { planDragBundle, assertPlanCommittable, type DragPlanBundle, type DragSt
 import { buildExportPackage, downloadPackage } from './core/exportPackage';
 import { computeLayouts } from './lib/layouts';
 import { visibleCueAt, sortCuesByStart } from './core/time';
+import { mediaVersionOf, diffAffectedCueIds, resolveTrackSync, resolveProjectSync, type SyncAnchor } from './core/sync';
+import { cloneSyncDoc, createEmptySyncDoc, normalizeProjectDoc } from './core/types';
 import type { DisplaySettings, MediaInfo, ProjectDoc } from './core/types';
 
 export default function App() {
@@ -62,7 +65,7 @@ export default function App() {
     (async () => {
       try {
         const saved = await loadProjectDoc();
-        if (alive && saved) setRecoveryDoc(saved);
+        if (alive && saved) setRecoveryDoc(normalizeProjectDoc(saved));
       } catch {
         /* 无存储或读取失败时进入欢迎页 */
       } finally {
@@ -228,6 +231,38 @@ export default function App() {
     }
   }, [adoptMediaUrl, player, store]);
 
+  // 同步校准示例：同一段 5000ms 媒体，载入源轨与多段锚点（候选未采用）
+  const handleLoadSyncSample = useCallback(async () => {
+    setBusy(true);
+    setBusyLabel('准备同步校准示例（生成/读取 5000ms 标记画面）…');
+    try {
+      let url: string;
+      const cached = await loadMediaBlob(SAMPLE_BLOB_KEY).catch(() => null);
+      if (cached) {
+        url = URL.createObjectURL(cached);
+      } else {
+        const pattern = await generatePatternVideo({
+          durationMs: 5000,
+          onProgress: (r) => setBusyLabel(`录制示例画面 ${Math.round(r * 100)}%`),
+        });
+        url = pattern.url;
+        await saveMediaBlob(SAMPLE_BLOB_KEY, pattern.blob).catch(() => undefined);
+      }
+      adoptMediaUrl(url);
+      store.loadDocument(createSyncSampleDoc());
+      setRecoveryDoc(null);
+      setSelectedId(null);
+      setDragBundle(null);
+      setSplitCueId(null);
+      store.toast('同步校准示例已载入：3 个候选锚点（未采用）。在右侧「同步校准」面板试算并采用', 'success');
+    } catch (err) {
+      store.toast(`载入同步示例失败：${(err as Error).message}`, 'error');
+    } finally {
+      setBusy(false);
+      setBusyLabel('');
+    }
+  }, [adoptMediaUrl, store]);
+
   const handleNewProject = useCallback(() => {
     const d = createEmptyDoc('未命名工程');
     const current = store.docRef.current;
@@ -244,7 +279,10 @@ export default function App() {
     (cueId: string | null, seek = false) => {
       setSelectedId(cueId);
       if (seek && cueId) {
-        const cue = store.docRef.current?.cues.find((c) => c.id === cueId);
+        // 跳转使用「当前显示轨」的时间：校准可用时是校准后时间，否则原轨
+        const d = store.docRef.current;
+        const active = d ? resolveProjectSync(d, mediaVersionOf(d.media)).activeCues : [];
+        const cue = active.find((c) => c.id === cueId) ?? d?.cues.find((c) => c.id === cueId);
         if (cue) player.seekTo(cue.startMs);
       }
     },
@@ -373,6 +411,74 @@ export default function App() {
     [store],
   );
 
+  // ---- 同步校准：候选锚点、采用/撤销整套映射 ----
+  // 高亮/画布/句表/导出都从这里得到的 activeCues 派生，保证同一映射版本；
+  // 只有 adopted 且媒体版本一致时 activeCues 才是校准轨，否则退回原轨。
+  const syncView = useMemo(() => {
+    const d = store.doc;
+    if (!d) return null;
+    return resolveProjectSync(d, mediaVersionOf(d.media));
+  }, [store.doc]);
+  const displayCues = syncView?.activeCues ?? (store.doc?.cues ?? []);
+  const calibrationActive = syncView?.status === 'ok';
+
+  /** 保存候选锚点：只写入 sync.anchors（不采用、不覆盖原字幕时间），进入撤销栈。 */
+  const handleSaveCandidateAnchors = useCallback(
+    (anchors: SyncAnchor[]) => {
+      const doc = store.docRef.current;
+      if (!doc) return;
+      store.commitPatch({
+        sync: {
+          ...cloneSyncDoc(doc.sync),
+          anchors: anchors.map((a) => ({ ...a })),
+        },
+      });
+    },
+    [store],
+  );
+
+  /** 采用整套映射：冻结锚点快照 + 绑定当前媒体版本，进入一次可撤销提交。 */
+  const handleAdoptSync = useCallback(
+    (anchors: SyncAnchor[]) => {
+      const doc = store.docRef.current;
+      if (!doc) return;
+      const version = mediaVersionOf(doc.media);
+      const before = resolveTrackSync(doc.cues, doc.sync.appliedAnchors.length ? doc.sync.appliedAnchors : [], doc.media?.durationMs ?? 0);
+      const preview = resolveTrackSync(doc.cues, anchors, doc.media?.durationMs ?? 0);
+      const affected = diffAffectedCueIds(doc.sync.adopted ? before : null, preview);
+      store.commitPatch({
+        sync: {
+          anchors: anchors.map((a) => ({ ...a })),
+          appliedAnchors: anchors.map((a) => ({ ...a })),
+          adopted: true,
+          mediaVersion: version,
+          adoptedRevision: doc.revision + 1,
+        },
+      });
+      store.toast(
+        `已采用整套同步映射（绑定媒体版本 ${version}）：影响 ${affected.length} 条字幕的显示时间；原轨时间保留、可撤销`,
+        'success',
+      );
+    },
+    [store],
+  );
+
+  /** 撤销采用：恢复整套映射（清空采用状态与应用锚点），原字幕时间本就未被覆盖。 */
+  const handleRevertSync = useCallback(() => {
+    const doc = store.docRef.current;
+    if (!doc) return;
+    store.commitPatch({
+      sync: {
+        ...cloneSyncDoc(doc.sync),
+        adopted: false,
+        appliedAnchors: [],
+        mediaVersion: mediaVersionOf(doc.media),
+        adoptedRevision: 0,
+      },
+    });
+    store.toast('已撤销同步映射采用：高亮/画布/导出恢复原轨（Ctrl+Z 可恢复采用）', 'info');
+  }, [store]);
+
   // ---- 拖动预演确认（原子提交） ----
   const handleDragConfirm = useCallback(
     (strategy: DragStrategy) => {
@@ -411,6 +517,10 @@ export default function App() {
         parts.push(`${livePkg.validation.overflowCueIds.length} 条字幕超过最大行数（${texts.join('、')}）`);
       }
       if (livePkg.validation.trackIssues.length > 0) parts.push(livePkg.validation.trackIssues[0].message);
+      if (livePkg.validation.uncalibratedCueIds.length > 0) {
+        parts.push(`${livePkg.validation.uncalibratedCueIds.length} 条字幕在锚范围之外（待校准，不外推）`);
+      }
+      if (livePkg.validation.syncIssues.length > 0) parts.push(livePkg.validation.syncIssues[0].message);
       store.toast(`阻止发布：${parts.join('；')}。请调整后再导出（不会删字或缩字）`, 'error');
       return;
     }
@@ -485,9 +595,36 @@ export default function App() {
         playing: player.playing,
         fontReady: fontReadyRef.current,
         selectedId,
+        sync: d
+          ? {
+              anchors: d.sync.anchors,
+              appliedAnchors: d.sync.appliedAnchors,
+              adopted: d.sync.adopted,
+              mediaVersion: d.sync.mediaVersion,
+              currentMediaVersion: mediaVersionOf(d.media),
+            }
+          : null,
+        syncStatus: d ? resolveProjectSync(d, mediaVersionOf(d.media)).status : 'none',
       };
     },
-    getVisibleCueId: () => visibleCueAt(store.docRef.current?.cues ?? [], player.timeRef.current)?.id ?? null,
+    getVisibleCueId: () => visibleCueAt(resolveProjectSync(store.docRef.current ?? { sync: createEmptySyncDoc(), cues: [], media: null }).activeCues, player.timeRef.current)?.id ?? null,
+    /** 返回当前显示轨（校准可用时为校准轨）——高亮与导出使用同一版本 */
+    getDisplayCues: () => {
+      const d = store.docRef.current;
+      if (!d) return [];
+      return resolveProjectSync(d, mediaVersionOf(d.media)).activeCues.map((c) => ({ id: c.id, startMs: c.startMs, endMs: c.endMs }));
+    },
+    /** 保存候选锚点（不采用、不覆盖原时间） */
+    setSyncAnchors: (anchors: SyncAnchor[]) => handleSaveCandidateAnchors(anchors),
+    /** 采用整套映射 */
+    adoptSync: (anchors?: SyncAnchor[]) => {
+      const d = store.docRef.current;
+      if (!d) return { ok: false, error: 'no doc' };
+      handleAdoptSync(anchors ?? d.sync.anchors);
+      return { ok: true };
+    },
+    revertSync: () => handleRevertSync(),
+    loadSyncSample: () => void handleLoadSyncSample(),
     seek: (ms: number) => player.seekTo(ms),
     togglePlay: () => void player.togglePlay(),
     loadSample: () => void handleLoadSample(),
@@ -541,7 +678,15 @@ export default function App() {
   const selectedCue = store.doc?.cues.find((c) => c.id === selectedId) ?? null;
   const splitDialogCue = store.doc?.cues.find((c) => c.id === splitCueId) ?? null;
   const mergePairForSelected = selectedCue ? findMergePair(store.doc?.cues ?? [], selectedCue.id) : null;
-  const visibleCue = store.doc ? visibleCueAt(store.doc.cues, player.timeMs) : null;
+  const visibleCue = store.doc ? visibleCueAt(displayCues, player.timeMs) : null;
+  // 选中句在校准轨中的映射时间（仅在同一 id 的校准结果存在时给出，用于对比）
+  const selectedCalibrated = calibrationActive && selectedCue
+    ? displayCues.find((c) => c.id === selectedCue.id)
+    : null;
+  const calibratedTime =
+    selectedCalibrated && selectedCue && (selectedCalibrated.startMs !== selectedCue.startMs || selectedCalibrated.endMs !== selectedCue.endMs)
+      ? { startMs: selectedCalibrated.startMs, endMs: selectedCalibrated.endMs }
+      : null;
 
   return (
     <div className="app-root">
@@ -557,6 +702,7 @@ export default function App() {
           onImportFile={(f) => void handleImportFile(f)}
           onGenerate={() => void handleGenerate()}
           onLoadSample={() => void handleLoadSample()}
+          onLoadSyncSample={() => void handleLoadSyncSample()}
           onUndo={store.undo}
           onRedo={store.redo}
           onSave={() => void store.flushSave()}
@@ -567,11 +713,13 @@ export default function App() {
 
       <main className="workspace">
         <section className="left-col">
-          <PlayerStage player={player} doc={store.doc} layouts={layouts} mediaUrl={mediaUrl} />
+          <PlayerStage player={player} doc={store.doc} cues={displayCues} layouts={layouts} mediaUrl={mediaUrl} />
           <Transport player={player} durationMs={durationMs} />
           {store.doc && (
             <Timeline
               doc={store.doc}
+              cues={displayCues}
+              readOnlyTiming={calibrationActive}
               timeMs={player.timeMs}
               visibleId={visibleCue?.id ?? null}
               selectedId={selectedId}
@@ -596,7 +744,7 @@ export default function App() {
                   </button>
                 </div>
                 <CueList
-                  cues={store.doc.cues}
+                  cues={displayCues}
                   timeMs={player.timeMs}
                   visibleId={visibleCue?.id ?? null}
                   selectedId={selectedId}
@@ -610,6 +758,7 @@ export default function App() {
               <CueEditor
                 cue={selectedCue}
                 timeMs={player.timeMs}
+                calibratedTime={calibratedTime}
                 hasAdjacentNext={mergePairForSelected ? mergePairForSelected.earlier.id === selectedCue?.id : false}
                 onTextChange={handleTextChange}
                 onTextBlur={store.endCoalesce}
@@ -617,6 +766,16 @@ export default function App() {
                 onSetEdgeFromTime={handleSetEdgeNow}
                 onSplit={(id) => setSplitCueId(id)}
                 onMergeNext={handleMergeNext}
+              />
+
+              <SyncPanel
+                doc={store.doc}
+                timeMs={player.timeMs}
+                calibrationActive={calibrationActive}
+                onAdopt={handleAdoptSync}
+                onRevert={handleRevertSync}
+                onSaveCandidateAnchors={handleSaveCandidateAnchors}
+                onToast={store.toast}
               />
 
               <SettingsPanel
@@ -650,6 +809,7 @@ export default function App() {
           onImportFile={(f) => void handleImportFile(f)}
           onGenerate={() => void handleGenerate()}
           onLoadSample={() => void handleLoadSample()}
+          onLoadSyncSample={() => void handleLoadSyncSample()}
         />
       )}
 

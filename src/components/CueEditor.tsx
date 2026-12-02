@@ -65,6 +65,8 @@ interface CueEditorProps {
   cue: Cue | null;
   timeMs: number;
   hasAdjacentNext: boolean;
+  /** 校准轨当前映射时间（若校准可用）；编辑器仍编辑原轨（源时间），二者可对比 */
+  calibratedTime?: { startMs: number; endMs: number } | null;
   onTextChange: (cueId: string, text: string) => void;
   onTextBlur: () => void;
   onTimeCommit: (cueId: string, patch: { startMs?: number; endMs?: number }) => string | null;
@@ -77,6 +79,7 @@ export function CueEditor({
   cue,
   timeMs,
   hasAdjacentNext,
+  calibratedTime,
   onTextChange,
   onTextBlur,
   onTimeCommit,
@@ -139,6 +142,13 @@ export function CueEditor({
           出点 = 当前 {timeMs}ms
         </button>
       </div>
+
+      {calibratedTime && (
+        <div className="calibrated-hint" data-testid="calibrated-hint">
+          校准轨显示：<span className="mono">{calibratedTime.startMs}–{calibratedTime.endMs} ms</span>
+          （原轨为源时间 {cue.startMs}–{cue.endMs} ms；此编辑器改的是原轨，不覆盖校准映射）
+        </div>
+      )}
 
       <div className="edit-actions">
         <button type="button" className="btn btn-secondary" data-testid="btn-split-editor" onClick={() => onSplit(cue.id)}>

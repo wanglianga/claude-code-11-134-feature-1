@@ -11,6 +11,7 @@ interface HeaderProps {
   onImportFile: (file: File) => void;
   onGenerate: () => void;
   onLoadSample: () => void;
+  onLoadSyncSample: () => void;
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
@@ -59,6 +60,9 @@ export function Header(props: HeaderProps) {
         </button>
         <button type="button" className="btn btn-ghost" data-testid="btn-sample" onClick={props.onLoadSample} disabled={props.busy}>
           🧪 规范示例
+        </button>
+        <button type="button" className="btn btn-ghost" data-testid="btn-sync-sample" onClick={props.onLoadSyncSample} disabled={props.busy}>
+          🧭 同步示例
         </button>
         <span className="header-divider" />
         <button type="button" className="btn btn-icon" data-testid="btn-undo" onClick={props.onUndo} disabled={!props.canUndo} title="撤销 Ctrl+Z">

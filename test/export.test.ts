@@ -104,3 +104,111 @@ describe('JSON 字幕包', () => {
     expect(reparsed.measurement.note).toContain('重新测量');
   });
 });
+
+describe('导出包同步校准块', () => {
+  it('未采用映射：导出原轨，sync.active=false', () => {
+    const doc = createSampleDoc();
+    const pkg = buildExportPackage({ doc, layouts: layoutsFor(doc), fontReady: true });
+    expect(pkg.sync.active).toBe(false);
+    expect(pkg.sync.adopted).toBe(false);
+    expect(pkg.cues.map((c) => [c.id, c.startMs, c.endMs])).toEqual([
+      ['cue-A', 0, 1000],
+      ['cue-B', 2000, 3000],
+    ]);
+    expect(pkg.cues[0].sync).toBeUndefined();
+    expect(pkg.validation.publishable).toBe(true);
+  });
+
+  it('已采用映射：导出校准后时间、逐句有理数与锚段、sync 块', () => {
+    const base = createSampleDoc();
+    const doc: ProjectDoc = {
+      ...base,
+      sync: {
+        anchors: [
+          { id: 'a0', sourceMs: 0, targetMs: 100 },
+          { id: 'a1', sourceMs: 1000, targetMs: 1300 },
+          { id: 'a2', sourceMs: 2000, targetMs: 2100 },
+          { id: 'a3', sourceMs: 3000, targetMs: 3400 },
+        ],
+        appliedAnchors: [
+          { id: 'a0', sourceMs: 0, targetMs: 100 },
+          { id: 'a1', sourceMs: 1000, targetMs: 1300 },
+          { id: 'a2', sourceMs: 2000, targetMs: 2100 },
+          { id: 'a3', sourceMs: 3000, targetMs: 3400 },
+        ],
+        adopted: true,
+        mediaVersion: 'media:sample-pattern-5000|代码生成时间标记画面-5000ms.webm',
+        adoptedRevision: 4,
+      },
+    };
+    const pkg = buildExportPackage({ doc, layouts: layoutsFor(doc), fontReady: true });
+    expect(pkg.sync.active).toBe(true);
+    expect(pkg.sync.anchors).toHaveLength(4);
+    expect(pkg.sync.mappingRevision).toBe(doc.revision);
+    expect(pkg.sync.rule.extrapolate).toBe(false);
+    // A=[0,1000) → [100,1300)；B=[2000,3000) → [2100,3400)
+    expect(pkg.cues.map((c) => [c.id, c.startMs, c.endMs])).toEqual([
+      ['cue-A', 100, 1300],
+      ['cue-B', 2100, 3400],
+    ]);
+    expect(pkg.cues[0].sync).toMatchObject({
+      sourceStartMs: 0,
+      sourceEndMs: 1000,
+      startRational: { num: 100, den: 1 },
+      endRational: { num: 1300, den: 1 },
+      status: 'calibrated',
+    });
+    expect(pkg.validation.publishable).toBe(true);
+  });
+
+  it('锚范围之外存在字幕：待校准阻止发布', () => {
+    const base = createSampleDoc();
+    const doc: ProjectDoc = {
+      ...base,
+      // 只有 [0,2000] 的锚范围，B 句源止点 3000 越界
+      sync: {
+        anchors: [
+          { id: 'a0', sourceMs: 0, targetMs: 0 },
+          { id: 'a1', sourceMs: 2000, targetMs: 2100 },
+        ],
+        appliedAnchors: [
+          { id: 'a0', sourceMs: 0, targetMs: 0 },
+          { id: 'a1', sourceMs: 2000, targetMs: 2100 },
+        ],
+        adopted: true,
+        mediaVersion: 'media:sample-pattern-5000|代码生成时间标记画面-5000ms.webm',
+        adoptedRevision: 3,
+      },
+    };
+    const pkg = buildExportPackage({ doc, layouts: layoutsFor(doc), fontReady: true });
+    expect(pkg.validation.uncalibratedCueIds).toContain('cue-B');
+    expect(pkg.validation.publishable).toBe(false);
+    // 未校准句保留原时标，不外推
+    expect(pkg.cues.find((c) => c.id === 'cue-B')!.startMs).toBe(2000);
+  });
+
+  it('媒体换版后旧映射不生效：sync.active=false，退回原轨', () => {
+    const base = createSampleDoc();
+    const doc: ProjectDoc = {
+      ...base,
+      media: { ...base.media!, blobKey: 'media:new-version' },
+      sync: {
+        anchors: [
+          { id: 'a0', sourceMs: 0, targetMs: 100 },
+          { id: 'a1', sourceMs: 1000, targetMs: 1300 },
+        ],
+        appliedAnchors: [
+          { id: 'a0', sourceMs: 0, targetMs: 100 },
+          { id: 'a1', sourceMs: 1000, targetMs: 1300 },
+        ],
+        adopted: true,
+        mediaVersion: 'media:sample-pattern-5000|代码生成时间标记画面-5000ms.webm',
+        adoptedRevision: 4,
+      },
+    };
+    const pkg = buildExportPackage({ doc, layouts: layoutsFor(doc), fontReady: true });
+    expect(pkg.sync.active).toBe(false);
+    expect(pkg.sync.adopted).toBe(true);
+    expect(pkg.cues[0].startMs).toBe(0); // 原轨
+  });
+});

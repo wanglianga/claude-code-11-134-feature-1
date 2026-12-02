@@ -11,6 +11,7 @@ interface WelcomeOverlayProps {
   onImportFile: (file: File) => void;
   onGenerate: () => void;
   onLoadSample: () => void;
+  onLoadSyncSample: () => void;
 }
 
 /** 首次进入 / 无工程时的工作台入口：恢复 IndexedDB 工程、导入视频、代码生成画面、规范示例。 */
@@ -23,6 +24,7 @@ export function WelcomeOverlay({
   onImportFile,
   onGenerate,
   onLoadSample,
+  onLoadSyncSample,
 }: WelcomeOverlayProps) {
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -69,6 +71,11 @@ export function WelcomeOverlay({
             <span className="welcome-action-icon">🧪</span>
             <strong>载入规范示例 A/B</strong>
             <span>媒体 5000ms，A=[0,1000)、B=[2000,3000)，一键复现拖动冲突两路结果</span>
+          </button>
+          <button type="button" className="welcome-action" data-testid="welcome-sync-sample" onClick={onLoadSyncSample} disabled={busy}>
+            <span className="welcome-action-icon">🧭</span>
+            <strong>载入同步校准示例</strong>
+            <span>源字幕来自另一剪辑版本，开头对齐后段漂移；4 个候选锚点分段线性修正</span>
           </button>
         </div>
 

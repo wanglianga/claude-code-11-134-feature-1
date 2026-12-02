@@ -109,8 +109,63 @@ export interface ProjectDoc {
   settings: DisplaySettings;
   /** 单条字幕轨；始终按 startMs 升序，区间互不重叠，相邻端点允许 */
   cues: Cue[];
+  /**
+   * 片段级同步校准（源字幕时间 → 当前媒体时间）。
+   * 采用前只作为候选（adopted=false），绝不覆盖原轨时间；
+   * 采用时记录 mediaVersion，媒体换版后映射即过期。
+   */
+  sync: SyncDoc;
   revision: number;
   updatedAt: number;
+}
+
+/** 一对同步锚点的持久形态（与 core/sync 的 SyncAnchor 同构，避免循环依赖重复定义）。 */
+export interface StoredSyncAnchor {
+  id: string;
+  sourceMs: Ms;
+  targetMs: Ms;
+}
+
+/** 工程内保存的同步校准状态。 */
+export interface SyncDoc {
+  /** 候选锚点（用户正在编辑/拖动的成对整数毫秒锚点），按源时刻升序 */
+  anchors: StoredSyncAnchor[];
+  /** 采用时的锚点快照：只有它参与高亮/画布/导出；候选编辑不静默改变它 */
+  appliedAnchors: StoredSyncAnchor[];
+  /** 是否已被用户「采用」：only adopted 的映射影响高亮/画布/导出 */
+  adopted: boolean;
+  /** 采用时的媒体版本（blobKey|name）；媒体换版后与当前不一致即过期 */
+  mediaVersion: string;
+  /** 采用时绑定的已确认修订号，便于与导出对账 */
+  adoptedRevision: number;
+}
+
+export function createEmptySyncDoc(): SyncDoc {
+  return { anchors: [], appliedAnchors: [], adopted: false, mediaVersion: '__none__', adoptedRevision: 0 };
+}
+
+/** 文档副本（深拷贝 sync 锚点数组，避免撤销栈共享可变对象）。 */
+export function cloneSyncDoc(sync: SyncDoc): SyncDoc {
+  return {
+    anchors: sync.anchors.map((a) => ({ ...a })),
+    appliedAnchors: sync.appliedAnchors.map((a) => ({ ...a })),
+    adopted: sync.adopted,
+    mediaVersion: sync.mediaVersion,
+    adoptedRevision: sync.adoptedRevision,
+  };
+}
+
+/** 兼容旧存储：补齐缺失的 sync 字段（旧工程没有同步校准）。 */
+export function normalizeProjectDoc(doc: ProjectDoc): ProjectDoc {
+  const raw = doc.sync as Partial<SyncDoc> | undefined;
+  const sync: SyncDoc = {
+    anchors: raw?.anchors ?? [],
+    appliedAnchors: raw?.appliedAnchors ?? [],
+    adopted: raw?.adopted ?? false,
+    mediaVersion: raw?.mediaVersion ?? '__none__',
+    adoptedRevision: raw?.adoptedRevision ?? 0,
+  };
+  return { ...doc, sync };
 }
 
 /** 断行后的一行（文本为字素拼接结果，宽度为实际测量值） */

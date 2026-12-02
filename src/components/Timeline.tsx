@@ -5,6 +5,10 @@ import { planDragBundle, type DragPlanBundle } from '../core/drag';
 
 interface TimelineProps {
   doc: ProjectDoc;
+  /** 当前显示轨（校准可用时为校准轨）；拖动/手柄编辑仍作用于原轨 doc.cues */
+  cues: Cue[];
+  /** 校准轨只读：显示校准后位置，但拖动/手柄编辑作用于原轨，故禁用编辑 */
+  readOnlyTiming?: boolean;
   timeMs: number;
   visibleId: string | null;
   selectedId: string | null;
@@ -39,6 +43,8 @@ const TICK_STEP = 500;
 
 export function Timeline({
   doc,
+  cues,
+  readOnlyTiming = false,
   timeMs,
   visibleId,
   selectedId,
@@ -171,6 +177,11 @@ export function Timeline({
   };
 
   const handleBlockPointerDown = (e: React.PointerEvent<HTMLDivElement>, cue: Cue) => {
+    if (readOnlyTiming) {
+      e.stopPropagation();
+      onToast('校准轨为只读显示：拖动/入出点请先撤销采用或切换回原轨', 'info');
+      return;
+    }
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
@@ -181,6 +192,11 @@ export function Timeline({
   };
 
   const handleEdgePointerDown = (e: React.PointerEvent<HTMLDivElement>, cue: Cue, edge: 'start' | 'end') => {
+    if (readOnlyTiming) {
+      e.stopPropagation();
+      onToast('校准轨为只读显示：入出点请先撤销采用或切换回原轨', 'info');
+      return;
+    }
     if (e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
@@ -220,7 +236,7 @@ export function Timeline({
         aria-valuenow={timeMs}
       >
         {/* 已确认字幕块 */}
-        {doc.cues.map((cue) => {
+        {cues.map((cue) => {
           const isSelected = cue.id === selectedId;
           const isActive = cue.id === visibleId;
           let left = xOf(cue.startMs);
